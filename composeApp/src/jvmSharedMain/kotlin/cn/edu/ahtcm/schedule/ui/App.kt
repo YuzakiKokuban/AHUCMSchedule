@@ -109,6 +109,20 @@ private val Accent: Color @Composable get() = MiuixTheme.colorScheme.primary
 private val Background: Color @Composable get() = MiuixTheme.colorScheme.background
 private val Shanghai = ZoneId.of("Asia/Shanghai")
 
+private fun PlatformActions.saveLogin(login: SavedLogin): Boolean {
+    val store = credentials ?: return false
+    val existing = runCatching { store.load() }.getOrNull()
+    return try {
+        if (existing != login) store.save(login)
+        passwordLoginSelected()
+        true
+    } catch (_: Exception) {
+        // Keep a valid matching record if only selecting the source failed.
+        if (runCatching { store.load() }.getOrNull() != login) runCatching { store.clear() }
+        false
+    }
+}
+
 @Composable
 fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
     val repository = platform.repository
@@ -127,7 +141,12 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
     val sharedSyncing by syncGate.running.collectAsState()
     var busy by remember { mutableStateOf(false) }
     var syncing by remember { mutableStateOf(false) }
-    var savedLogin by remember { mutableStateOf(false) }
+    var savedAccount by remember { mutableStateOf<String?>(null) }
+    var editingLogin by remember { mutableStateOf(false) }
+    var confirmingClear by remember { mutableStateOf(false) }
+    var connecting by remember { mutableStateOf(false) }
+    var retryOnReturn by remember { mutableStateOf(false) }
+    var saveWarning by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf(platform.repository.loadError) }
     var failure by remember { mutableStateOf(platform.repository.loadError != null) }
     var account by remember { mutableStateOf("") }
@@ -152,6 +171,13 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
         terms = knownTerms(platform)
         if (platform.sessionReady) {
             authenticated = true
+            if (generation > 0L) {
+                password = ""
+                editingLogin = false
+                saveWarning = null
+                savedAccount = withContext(Dispatchers.IO) { runCatching { platform.credentials?.load()?.account }.getOrNull() }
+                account = savedAccount.orEmpty()
+            }
             if (!syncGate.running.value) syncGate.nextCheckMillis = 0L
             snapshot = selectedSnapshot()
             noticeSnapshot = platform.noticeStore?.snapshot()
@@ -189,10 +215,15 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
             noticeSnapshot = refreshed.notices
             noticeError = refreshed.noticeError
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) {
+        catch (e: Exception) {
             failure = true
-            message = "同步未完成，请检查网络或重新连接教务；已保存的数据保留。"
-        } finally { busy = false; syncing = false; syncGate.release() }
+            message = (e as? SchoolException)?.message ?: "同步未完成，请检查网络后重试。已保留本地数据。"
+        } finally {
+            authenticated = platform.sessionReady
+            busy = false
+            syncing = false
+            syncGate.release()
+        }
     }
     LaunchedEffect(authenticated, foreground, repository, generation) {
         if (authenticated && foreground) {
@@ -213,68 +244,91 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
         }
     }
     suspend fun authenticate(login: SavedLogin, persist: Boolean) {
-        authenticated = false
+        retryOnReturn = false
+        connecting = true
         busy = true
         try {
-            val saveError = withContext(Dispatchers.IO) {
+            val persisted = withContext(Dispatchers.IO) {
                 val school = platform.school ?: throw SchoolException("请连接教务系统")
                 school.withSession {
                     school.login(login.account, login.password)
                     platform.selectAccount(login.account)
-                    if (persist) runCatching { platform.passwordLoginSelected(); platform.credentials?.save(login) }.exceptionOrNull()
-                    else null
+                    !persist || platform.saveLogin(login)
                 }
             }
             snapshot = selectedSnapshot()
             noticeSnapshot = platform.noticeStore?.snapshot()
             noticeError = platform.noticeStore?.loadError
             authenticated = platform.sessionReady
-            if (saveError != null) {
-                // A failed atomic save may have left another account's old login.
-                // Clear that stale login without treating the successful login as failed.
-                savedLogin = withContext(Dispatchers.IO) { runCatching { platform.credentials?.clear() }.isFailure }
-                failure = true
-                message = if (savedLogin) "本次已登录，但账号无法保存；请清除旧登录信息后重试" else "本次已登录，但账号未能保存，下次需重新登录"
-            } else {
-                savedLogin = platform.credentials != null
-                failure = false
-                message = null
-            }
+            password = ""
+            editingLogin = false
+            savedAccount = login.account.takeIf { persisted && platform.credentials != null }
+            saveWarning = if (persisted) null else "本次已连接，登录信息保存失败。请检查本机存储后重试。"
+            failure = false
+            message = null
+            syncGate.nextCheckMillis = 0L
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) {
+            authenticated = platform.sessionReady
             failure = true
             platform.connectionFailed(e)
-            message = (e as? SchoolException)?.message ?: "自动登录未完成，请检查网络或重新登录"
-        } finally { busy = false }
+            retryOnReturn = !persist && e is java.io.IOException
+            message = (e as? SchoolException)?.message ?: "连接未完成，请检查网络后重试"
+        } finally {
+            busy = false
+            connecting = false
+        }
+    }
+    suspend fun restoreLogin() {
+        if (busy || syncGate.running.value) return
+        busy = true
+        connecting = true
+        retryOnReturn = false
+        try {
+            if (!platform.sessionReady && platform.webLoginAvailable) {
+                try {
+                    if (withContext(Dispatchers.IO) { platform.restoreWebSession() }) {
+                        authenticated = platform.sessionReady
+                        snapshot = selectedSnapshot()
+                        noticeSnapshot = platform.noticeStore?.snapshot()
+                        failure = false
+                        message = null
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) {
+                    retryOnReturn = e is java.io.IOException
+                    message = if (retryOnReturn) "暂时无法连接教务，请检查网络后重试" else "网页会话已失效，请重新网页登录"
+                    failure = true
+                }
+            }
+            val stored = withContext(Dispatchers.IO) { platform.credentials?.load() }
+            saveWarning = null
+            savedAccount = stored?.account
+            if (stored != null) {
+                account = stored.account
+                if (!platform.sessionReady) authenticate(stored, false)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) {
+            saveWarning = "无法读取本地密码，请重试或重新保存登录。"
+        } finally {
+            busy = false
+            connecting = false
+        }
+    }
+    LaunchedEffect(platform) { restoreLogin() }
+    LaunchedEffect(foreground) {
+        if (foreground && retryOnReturn && !editingLogin && password.isEmpty()) restoreLogin()
+    }
+    fun requestSync() {
+        if (busy || syncGate.running.value) return
+        when {
+            platform.sessionReady -> scope.launch { syncSchool() }
+            savedAccount != null || saveWarning != null || retryOnReturn -> scope.launch { restoreLogin() }
+            else -> page = 2
+        }
     }
     LaunchedEffect(platform) {
-        if (!platform.sessionReady && platform.webLoginAvailable) {
-            busy = true
-            try {
-                val restored = withContext(Dispatchers.IO) { platform.restoreWebSession() }
-                if (restored) {
-                    authenticated = platform.sessionReady
-                    savedLogin = true
-                    snapshot = selectedSnapshot()
-                    noticeSnapshot = platform.noticeStore?.snapshot()
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { message = "网页会话无法恢复，请重新网页登录"; failure = true }
-            finally { busy = false }
-        }
-        if (platform.credentials != null) {
-            busy = true
-            try {
-                val stored = withContext(Dispatchers.IO) { platform.credentials?.load() }
-                if (stored != null) {
-                    account = stored.account
-                    savedLogin = true
-                    if (!platform.sessionReady) authenticate(stored, false)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { message = "本地账号读取失败，请重新登录"; failure = true }
-            finally { busy = false }
-        }
         platform.integrationFeedback?.collect { feedback ->
             if (feedback != null) {
                 snapshot = selectedSnapshot()
@@ -286,7 +340,6 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
     fun loginSchool() {
         if (busy || syncGate.running.value) return
         val login = SavedLogin(account.trim(), password)
-        password = ""
         scope.launch { authenticate(login, true) }
     }
     suspend fun receiveFile(bytes: ByteArray?, error: String?) {
@@ -341,24 +394,27 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
     MiuixTheme(controller = theme) {
         AdaptiveAppScaffold(desktop = platform.desktop, page = page, onNavigate = { page = it },
             status = if (authenticated) "已连接教务 · 前台自动同步" else "离线查看", topBar = {
-                AppTopBar(platform.desktop, page, syncing || sharedSyncing, !busy && !sharedSyncing) {
-                    if (authenticated) scope.launch { syncSchool() }
-                    else { page = 2; message = "请登录教务系统，之后打开应用会自动同步"; failure = false }
-                }
+                AppTopBar(platform.desktop, page, connecting || syncing || sharedSyncing, !busy && !sharedSyncing, ::requestSync)
             },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
                 Spacer(Modifier.height(8.dp))
-                if (message != null) {
+                AnimatedContent(targetState = message, transitionSpec = {
+                    fadeIn(tween(140)) togetherWith fadeOut(tween(90))
+                }, label = "feedback") { feedback ->
+                  if (feedback != null) {
                     // Follow the theme's container/content pair so the banner keeps
                     // readable contrast in dark mode and with Monet palettes.
                     val bannerBackground = if (failure) MiuixTheme.colorScheme.errorContainer else MiuixTheme.colorScheme.primaryContainer
                     val bannerContent = if (failure) MiuixTheme.colorScheme.onErrorContainer else MiuixTheme.colorScheme.onPrimaryContainer
-                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                        .background(bannerBackground).padding(14.dp)) {
-                        Text(message!!, fontSize = 13.sp, color = bannerContent)
+                    Row(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(12.dp))
+                        .background(bannerBackground).padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(feedback, modifier = Modifier.weight(1f).heightIn(max = 100.dp).verticalScroll(rememberScrollState())
+                            .padding(vertical = 10.dp), fontSize = 13.sp, color = bannerContent)
+                        Text("关闭", modifier = Modifier.clickable { message = null }.padding(14.dp),
+                            fontSize = 13.sp, color = bannerContent)
                     }
-                    Spacer(Modifier.height(12.dp))
+                  }
                 }
                 AnimatedContent(targetState = page, modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds(),
                     transitionSpec = {
@@ -371,7 +427,7 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                         val current = snapshot
                         if (current == null) {
                             selectedTerm?.let { Text(it.label, fontSize = 13.sp, color = Muted); Text("这个学期还没有缓存课表", color = Muted) }
-                            EmptySchedule({ platform.openSchool() }, { importFile() })
+                            EmptySchedule({ if (authenticated || savedAccount != null) requestSync() else page = 2 }, { importFile() }, authenticated || savedAccount != null, !busy && !sharedSyncing)
                         } else {
                             val week = ChronoUnit.WEEKS.between(LocalDate.parse(current.weekOneMonday), monday) + 1
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -384,18 +440,23 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                                     { monday = today.minusDays((today.dayOfWeek.value - 1).toLong()) }, { monday = monday.plusWeeks(1) })
                             }
                             Spacer(Modifier.height(if (LocalAppLayout.current.shortWindow) 2.dp else 10.dp))
-                            val formatted = runCatching {
-                                Instant.parse(current.retrievedAt).atZone(Shanghai).format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-                            }.getOrDefault(current.retrievedAt)
-                            Text(if (current.source == "school") "上次教务同步 · $formatted${if (!authenticated) "  ／  请登录检查更新" else ""}" else "文件导入 · $formatted  ／  请同步确认最新安排", fontSize = 12.sp, color = Muted)
+                            val formatted = formatInstant(current.retrievedAt)
+                            val sourceLabel = when {
+                                current.source != "school" -> "文件导入 · $formatted  ／  请同步确认最新安排"
+                                authenticated -> "上次教务同步 · $formatted"
+                                savedAccount != null -> "上次教务同步 · $formatted  ／  点击同步重连"
+                                else -> "上次教务同步 · $formatted  ／  请登录检查更新"
+                            }
+                            Text(sourceLabel, fontSize = 12.sp, color = Muted)
                             if (current.periods.isEmpty() && !LocalAppLayout.current.shortWindow) Text("作息时间待同步", fontSize = 11.sp, color = Muted)
                             Spacer(Modifier.height(if (LocalAppLayout.current.shortWindow) 2.dp else 8.dp))
+                            val timetableScroll = rememberScrollState()
                             AnimatedContent(targetState = monday, modifier = Modifier.weight(1f).clipToBounds()
                                 .testTag("week-swipe").periodSwipe({ monday = monday.minusWeeks(1) }, { monday = monday.plusWeeks(1) }),
                                 transitionSpec = {
                                     directionalSlide(targetState > initialState, motionTravel)
                                 }, label = "week") { shownMonday ->
-                                WeekBoard(current, shownMonday, today, Modifier.fillMaxSize())
+                                WeekBoard(current, shownMonday, today, timetableScroll, Modifier.fillMaxSize())
                             }
                         }
                     }
@@ -403,46 +464,76 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                     1 -> NoticePanel(noticeSnapshot, noticeError, Modifier.weight(1f))
                     2 -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
                       Column(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                      Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
-                        Text("学期", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(selectedTerm?.label ?: "连接教务后获取学期", color = Muted)
-                        TextButton("选择学期", { pickingTerm = true }, enabled = !busy && !sharedSyncing && terms.isNotEmpty())
-                        Text("同时控制课表和校历", fontSize = 13.sp, color = Muted)
+                      if (terms.isNotEmpty()) {
+                          Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                              Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                  Column(Modifier.weight(1f)) {
+                                      Text(selectedTerm?.label ?: "学期", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                                      Text("课表与校历", fontSize = 13.sp, color = Muted)
+                                  }
+                                  TextButton("选择学期", { pickingTerm = true }, enabled = !busy && !sharedSyncing)
+                              }
+                          }
                       }
                       Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(24.dp)) {
                         Text("从教务系统获取课表", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
                         Spacer(Modifier.height(16.dp))
-                        if (platform.webLoginAvailable) {
-                            TextButton("网页登录教务系统", { platform.openWebLogin(account) }, modifier = Modifier.fillMaxWidth(), enabled = !busy && !sharedSyncing)
-                            Spacer(Modifier.height(16.dp))
-                        }
+                        val available = !busy && !sharedSyncing
+                        val hasLogin = savedAccount != null || authenticated
                         if (platform.school != null) {
-                            LoginField("学号", account, { account = it }, "account")
+                            val status = when {
+                                connecting -> "正在连接教务…"
+                                authenticated && sharedSyncing -> "已连接，正在同步…"
+                                authenticated -> "已连接教务"
+                                savedAccount != null -> "暂时离线"
+                                else -> "使用统一身份认证登录"
+                            }
+                            Text(status, color = if (authenticated) Accent else Ink, fontWeight = FontWeight.Medium)
+                            val hint = when {
+                                savedAccount != null -> "学号尾号 ${savedAccount?.takeLast(4)} · 密码已加密保存"
+                                authenticated && platform.webLoginAvailable -> "网页登录仅保存会话，过期后需重新验证"
+                                else -> "登录成功后在本机加密保存密码，打开应用自动同步"
+                            }
+                            Text(saveWarning ?: hint, fontSize = 13.sp, color = Muted)
                             Spacer(Modifier.height(12.dp))
-                            LoginField("密码", password, { password = it }, "password", true)
-                            Spacer(Modifier.height(16.dp))
-                            TextButton(if (busy) "连接中…" else "登录并同步", { loginSchool() }, enabled = !busy && !sharedSyncing && account.isNotBlank() && password.isNotEmpty())
-                            Spacer(Modifier.height(12.dp))
-                            Text("账号加密保存在本机，打开应用自动登录同步。", fontSize = 13.sp, color = Muted)
-                            Spacer(Modifier.height(8.dp))
-                            Text("前台每 5 分钟同步，可手动刷新。", fontSize = 13.sp, color = Muted)
-                        }
-                        if (savedLogin || platform.webLoginAvailable) {
-                            Spacer(Modifier.height(12.dp))
-                            TextButton("清除已保存登录", {
-                                scope.launch {
-                                    busy = true
-                                    try {
-                                        withContext(Dispatchers.IO) {
-                                            platform.school?.withSession { platform.credentials?.clear(); platform.clearWebSession(); platform.school?.logout() }
-                                        }
-                                        savedLogin = false; authenticated = false; account = ""; message = "已清除本地登录信息"
-                                    } catch (_: Exception) { failure = true; message = "登录信息清理失败，请重试" }
-                                    finally { busy = false }
+                            if (hasLogin) {
+                                if (!editingLogin) {
+                                    TextButton(if (authenticated) "立即同步" else "使用已保存密码重连", ::requestSync,
+                                        modifier = Modifier.fillMaxWidth(), enabled = available,
+                                        colors = ButtonDefaults.textButtonColorsPrimary())
+                                    Spacer(Modifier.height(8.dp))
                                 }
-                            }, enabled = !busy && !sharedSyncing, modifier = Modifier.fillMaxWidth())
+                                TextButton(if (editingLogin) "取消修改" else "切换账号或更新密码", {
+                                    editingLogin = !editingLogin
+                                    account = savedAccount.orEmpty()
+                                    password = ""
+                                }, modifier = Modifier.fillMaxWidth(), enabled = available)
+                            }
+                            AnimatedVisibility(visible = editingLogin || !hasLogin) {
+                                Column(Modifier.padding(top = if (editingLogin) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    LoginField("学号", account, {
+                                        if (account != it) password = ""
+                                        account = it
+                                    }, "account", enabled = available)
+                                    LoginField("密码", password, { password = it }, "password", secret = true, enabled = available)
+                                    TextButton(if (connecting) "连接中…" else "登录并同步", { loginSchool() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                                        enabled = available && account.isNotBlank() && password.isNotEmpty())
+                                    if (platform.webLoginAvailable) {
+                                        TextButton("网页登录教务系统", { platform.openWebLogin(account) },
+                                            modifier = Modifier.fillMaxWidth(), enabled = available)
+                                    }
+                                }
+                            }
                         }
-                        Spacer(Modifier.height(16.dp))
+                        if (hasLogin || saveWarning != null || (platform.webLoginAvailable && failure)) {
+                            Spacer(Modifier.height(12.dp))
+                            TextButton("清除已保存登录", { confirmingClear = true },
+                                enabled = available, modifier = Modifier.fillMaxWidth())
+                        }
+                      }
+                      Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
                         TextButton("打开教务系统", { platform.openSchool() }, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(12.dp))
                         TextButton("导入官方 XLS 文件", { importFile() }, modifier = Modifier.fillMaxWidth(), enabled = !busy && !sharedSyncing)
@@ -496,6 +587,44 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                 Spacer(Modifier.height(8.dp))
             }
         }
+    WindowDialog(show = confirmingClear, title = "清除已保存登录？", onDismissRequest = { confirmingClear = false }) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("将退出教务并删除本机保存的密码和网页会话。已缓存的课表仍可离线查看。")
+            TextButton("确认清除", {
+                confirmingClear = false
+                scope.launch {
+                    if (busy || !syncGate.acquire()) return@launch
+                    busy = true
+                    try {
+                        withContext(Dispatchers.IO) {
+                            platform.school?.withSession {
+                                platform.credentials?.clear()
+                                platform.clearWebSession()
+                                platform.school?.logout()
+                            }
+                        }
+                        savedAccount = null
+                        saveWarning = null
+                        retryOnReturn = false
+                        editingLogin = false
+                        authenticated = false
+                        account = ""
+                        password = ""
+                        failure = false
+                        message = "已清除本地登录信息"
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) {
+                        failure = true
+                        message = "登录信息清理失败，请重试"
+                    } finally {
+                        busy = false
+                        syncGate.release()
+                    }
+                }
+            }, modifier = Modifier.fillMaxWidth())
+            TextButton("取消", { confirmingClear = false }, modifier = Modifier.fillMaxWidth())
+        }
+    }
     WindowDialog(show = rebindPrompt != null && rebindPrompt == xiaoAiConflict,
         title = "重新绑定小爱课表", onDismissRequest = { rebindPrompt = null }) {
         rebindPrompt?.let { conflict ->
@@ -550,9 +679,9 @@ internal fun formatInstant(value: String) = runCatching {
     Instant.parse(value).atZone(Shanghai).format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
 }.getOrDefault(value)
 
-@Composable private fun LoginField(label: String, value: String, onChange: (String) -> Unit, tag: String, secret: Boolean = false) {
+@Composable private fun LoginField(label: String, value: String, onChange: (String) -> Unit, tag: String, secret: Boolean = false, enabled: Boolean) {
     TextField(value = value, onValueChange = onChange, modifier = Modifier.fillMaxWidth().testTag(tag),
-        label = label, singleLine = true,
+        label = label, singleLine = true, enabled = enabled,
         keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text, autoCorrectEnabled = false),
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
 
@@ -579,17 +708,18 @@ private fun BrandMark(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun EmptySchedule(openSchool: () -> Unit, importFile: () -> Unit) {
-    Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(28.dp)) {
+private fun EmptySchedule(connect: () -> Unit, importFile: () -> Unit, canSync: Boolean, enabled: Boolean) {
+    Card(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), insideMargin = PaddingValues(28.dp)) {
         BrandMark(Modifier.size(60.dp))
         Spacer(Modifier.height(16.dp))
         Text("暂无课表", fontSize = 25.sp, fontWeight = FontWeight.Bold, color = Ink)
         Spacer(Modifier.height(12.dp))
-        Text("请登录教务系统同步，或导入官方 XLS 课表。", color = Muted, lineHeight = 24.sp)
+        Text(if (canSync) "同步所选学期，或导入官方 XLS 课表。" else "请登录教务系统同步，或导入官方 XLS 课表。", color = Muted, lineHeight = 24.sp)
         Spacer(Modifier.height(22.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TextButton("前往教务系统", openSchool)
-            TextButton("选择课表文件", importFile)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextButton(if (canSync) "同步课表" else "去登录", connect, modifier = Modifier.fillMaxWidth(),
+                enabled = enabled, colors = ButtonDefaults.textButtonColorsPrimary())
+            TextButton("选择课表文件", importFile, modifier = Modifier.fillMaxWidth(), enabled = enabled)
         }
     }
 }
@@ -629,7 +759,7 @@ private fun courseBlocks(lessons: List<Lesson>): List<CourseBlock> {
 }
 
 @Composable
-private fun WeekBoard(snapshot: ScheduleSnapshot, monday: LocalDate, today: LocalDate, modifier: Modifier) {
+private fun WeekBoard(snapshot: ScheduleSnapshot, monday: LocalDate, today: LocalDate, timetableScroll: ScrollState, modifier: Modifier) {
     val layout = LocalAppLayout.current
     var selectedKey by rememberSaveable(snapshot.termCode, monday.toString()) { mutableStateOf<String?>(null) }
     val selected = snapshot.lessons.firstOrNull { lessonSelectionKey(it) == selectedKey }
@@ -646,8 +776,9 @@ private fun WeekBoard(snapshot: ScheduleSnapshot, monday: LocalDate, today: Loca
             }
             repeat(7) { day ->
                 val date = monday.plusDays(day.toLong())
-                Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center) {
+                Column(Modifier.weight(1f).fillMaxHeight()
+                    .background(if (date == today) Accent.copy(alpha = 0.13f) else Color.Transparent, RoundedCornerShape(10.dp)),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     Text("周${"一二三四五六日"[day]}", fontSize = 12.sp,
                         color = if (date == today) Accent else Ink, fontWeight = FontWeight.Medium)
                     Text("${date.monthValue}/${date.dayOfMonth}", fontSize = 10.sp,
@@ -655,7 +786,7 @@ private fun WeekBoard(snapshot: ScheduleSnapshot, monday: LocalDate, today: Loca
                 }
             }
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).verticalScroll(timetableScroll)) {
           val gridWidth = maxWidth
           Box(Modifier.fillMaxWidth().height(rowHeight * 14)) {
             Canvas(Modifier.matchParentSize()) {

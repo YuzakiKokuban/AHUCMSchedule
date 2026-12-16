@@ -112,11 +112,50 @@ class UnifiedSchoolSyncTest {
         } finally { dir.toFile().deleteRecursively() }
     }
 
-    private fun school(requests: MutableList<SchoolRequest>, current: String = "202601", failCalendar: Boolean = false, failTimetable: Boolean = false) = SchoolClient(SchoolTransport { request ->
+    @Test fun `expired session renews once and only for the current account`() = runBlocking {
+        val dir = Files.createTempDirectory("session-renewal")
+        try {
+            val requests = mutableListOf<SchoolRequest>()
+            var saved = SavedLogin("student", "example")
+            var expiredResponses = 1
+            val client = school(requests, expire = { expiredResponses-- > 0 })
+            val actions = object : PlatformActions {
+                override val repository = ScheduleRepository(dir)
+                override val school = client
+                override val credentials = object : CredentialStore {
+                    override fun load() = saved
+                    override fun save(login: SavedLogin) = error("Unexpected credential write")
+                    override fun clear() = error("Unexpected credential removal")
+                }
+                override fun openSchool() = Unit
+                override fun chooseXls(onResult: (ByteArray?, String?) -> Unit) = Unit
+            }
+            fun submissions() = requests.count { URI(it.url).path == "/tpass/login" && it.method == "POST" }
+            client.login(saved.account, saved.password)
+            assertIs<UpdateResult.Success>(synchronizeSchool(actions, layoutTerm).schedule)
+            assertEquals(2, submissions())
+            val cached = actions.repository.snapshot()
+            expiredResponses = 2
+            assertFailsWith<SessionExpiredException> { synchronizeSchool(actions, layoutTerm) }
+            assertEquals(3, submissions())
+            assertEquals(cached, actions.repository.snapshot())
+            client.login(saved.account, saved.password)
+            saved = SavedLogin("other", "example")
+            expiredResponses = 1
+            assertFailsWith<SessionExpiredException> { synchronizeSchool(actions, layoutTerm) }
+            assertEquals(4, submissions())
+            assertFalse(client.isAuthenticated)
+        } finally { dir.toFile().deleteRecursively() }
+    }
+
+    private fun school(requests: MutableList<SchoolRequest>, current: String = "202601", failCalendar: Boolean = false, failTimetable: Boolean = false, expire: () -> Boolean = { false }) = SchoolClient(SchoolTransport { request ->
         requests += request
         val periods = (1..14).joinToString(",") { """{"jcdm":"$it","qssj":"08:30:00","jssj":"09:10:00"}""" }
         val body = when (URI(request.url).path) {
-            "/new/student/xsgrkb/main.page" -> "url: '/new/student/xsgrkb/week.page?xnxqdm=$current'"
+            "/tpass/login" -> if (request.method == "GET")
+                "<form id='loginForm' action='/tpass/login'><input name='lt' value='token'></form>" else "ok"
+            "/new/desktop/getMenu" -> "xsgrkb/main.page"
+            "/new/student/xsgrkb/main.page" -> if (expire()) "<form id='loginForm'></form>" else "url: '/new/student/xsgrkb/week.page?xnxqdm=$current'"
             "/new/student/xsgrkb/week.page" -> """<select id='xnxqdm'><option value='202601' selected>2026-2027-1</option></select><script>var businessHours = $.parseJSON('[$periods]');</script>"""
             "/new/student/xlxx/xlxxlist.page" -> """<select id='xnxqdm'><option value='202601' ${if (current == "202601") "selected" else ""}>2026-2027-1</option><option value='202602' ${if (current == "202602") "selected" else ""}>2026-2027-2</option></select>"""
             "/new/xlxx/data" -> if (failCalendar) """{"code":0,"data":[]}""" else layoutCalendarJson()

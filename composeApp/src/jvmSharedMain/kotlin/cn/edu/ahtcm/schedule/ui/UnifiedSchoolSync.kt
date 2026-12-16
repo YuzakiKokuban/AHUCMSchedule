@@ -35,15 +35,38 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
     val context = currentCoroutineContext()
     return withContext(Dispatchers.IO) {
         school.withSession {
-            fun checkOwner() {
+            fun checkGeneration() {
                 context.ensureActive()
                 if (platform.repository !== repository || platform.sessionGeneration?.value != generation) throw CancellationException("Account changed")
-                if (!platform.sessionReady) throw SchoolException("请重新登录后同步")
+            }
+            fun checkOwner() {
+                checkGeneration()
+                if (!platform.sessionReady) throw SessionExpiredException()
+            }
+            var renewed = false
+            fun <T> fetch(action: () -> T): T {
+                checkOwner()
+                return try {
+                    action()
+                } catch (expired: SessionExpiredException) {
+                    checkGeneration()
+                    if (renewed) throw expired
+                    val login = platform.credentials?.load()?.takeIf { school.matchesAccount(it.account) }
+                        ?: throw expired
+                    checkGeneration()
+                    renewed = true
+                    school.login(login.account, login.password)
+                    checkOwner()
+                    action()
+                }
             }
             checkOwner()
             var schoolCurrentTerm: String? = null
             val result = repository.synchronizeSchool(beforeCommit = ::checkOwner) {
-                school.downloadSchoolTimetable(requested).also { schoolCurrentTerm = it.currentTermCode; checkOwner() }
+                val timetable = fetch { school.downloadSchoolTimetable(requested) }
+                schoolCurrentTerm = timetable.currentTermCode
+                checkOwner()
+                timetable
             }
             checkOwner()
             // The timetable endpoint already identifies the school's current
@@ -53,7 +76,7 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
             var terms: AcademicCalendarTerms? = null
             var calendarError: String? = null
             if (calendarStore != null) try {
-                terms = school.fetchAcademicCalendarTerms()
+                terms = fetch { school.fetchAcademicCalendarTerms() }
                 checkOwner()
                 calendarStore.saveTerms(terms, ::checkOwner)
             } catch (e: CancellationException) { throw e }
@@ -63,7 +86,7 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
             if (calendarStore != null && calendarError == null && term != null) {
                 var saving = false
                 try {
-                    val calendar = school.fetchAcademicCalendar(term)
+                    val calendar = fetch { school.fetchAcademicCalendar(term) }
                     checkOwner()
                     saving = true
                     calendarStore.save(calendar, ::checkOwner)
@@ -78,7 +101,7 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
             }
             val noticeError = try {
                 if (noticeStore != null) {
-                    val notices = school.fetchNotices()
+                    val notices = fetch { school.fetchNotices() }
                     checkOwner()
                     noticeStore.save(notices)
                 }

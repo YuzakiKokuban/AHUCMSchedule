@@ -24,7 +24,8 @@ fun interface SchoolTransport {
     fun clearSession() = Unit
     fun installSessionCookies(cookies: Map<String, String>) { throw UnsupportedOperationException("Browser sessions unavailable") }
 }
-class SchoolException(message: String) : Exception(message)
+open class SchoolException(message: String) : Exception(message)
+class SessionExpiredException : SchoolException("教务会话已过期，请重新连接")
 
 /** Cookies stay in memory. No global cookie handler, credentials, or body logging. */
 class SchoolHttpTransport : SchoolTransport {
@@ -148,6 +149,8 @@ class SchoolClient(private val transport: SchoolTransport = SchoolHttpTransport(
         isAuthenticated = true
     }
 
+    fun matchesAccount(account: String) = accountKey == accountKey(account)
+
     @Synchronized fun logout() {
         isAuthenticated = false
         accountKey = null
@@ -229,11 +232,22 @@ class SchoolClient(private val transport: SchoolTransport = SchoolHttpTransport(
                 requireSchoolUrl(next)
                 current = if (result.status in listOf(307, 308)) current.copy(url = next.toString()) else SchoolRequest(next.toString(), referer = current.url)
             } else {
+                if (isAuthenticated && (result.status == 401 || result.isLoginPage())) {
+                    isAuthenticated = false
+                    throw SessionExpiredException()
+                }
                 if (result.status !in 200..299) throw SchoolException("学校服务暂不可用（${result.status}）")
                 return result
             }
         }
         throw SchoolException("学校登录跳转次数过多，请稍后重试")
+    }
+
+    private fun SchoolResponse.isLoginPage(): Boolean {
+        // The XLS export is binary. A redirected export can still return HTML.
+        if (bytes.firstOrNull() == 0xD0.toByte()) return false
+        val body = text()
+        return body.contains("loginForm") && Jsoup.parse(body).selectFirst("form#loginForm") != null
     }
 
     private fun encode(params: Map<String, String>) = params.entries.joinToString("&") { (k,v) -> "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}" }

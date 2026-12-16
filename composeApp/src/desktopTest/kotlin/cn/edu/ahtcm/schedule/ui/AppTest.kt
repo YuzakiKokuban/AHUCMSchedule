@@ -289,6 +289,45 @@ class AppTest {
         } finally { directory.toFile().deleteRecursively() }
     }
 
+    @Test fun `offline saved login can reconnect without typing and failed manual login keeps input`() {
+        val directory = Files.createTempDirectory("offline-login")
+        try {
+            val attempts = java.util.concurrent.atomic.AtomicInteger()
+            val actions = object : PlatformActions {
+                override val repository = ScheduleRepository(directory)
+                override val credentials = object : cn.edu.ahtcm.schedule.core.CredentialStore {
+                    override fun load() = cn.edu.ahtcm.schedule.core.SavedLogin("12345678", "example")
+                    override fun save(login: cn.edu.ahtcm.schedule.core.SavedLogin) = error("offline")
+                    override fun clear() = error("offline")
+                }
+                override val school = cn.edu.ahtcm.schedule.core.SchoolClient {
+                    attempts.incrementAndGet()
+                    throw java.io.IOException()
+                }
+                override fun openSchool() = Unit
+                override fun chooseXls(onResult: (ByteArray?, String?) -> Unit) = Unit
+            }
+            compose.setContent {
+                Box(Modifier.requiredSize(390.dp, 760.dp).testTag("connection-phone")) { App(actions) }
+            }
+            compose.waitUntil(5000) { attempts.get() == 1 }
+            compose.onNodeWithText("连接教务").performClick()
+            compose.onNodeWithTag("password").assertDoesNotExist()
+            val preview = compose.onNodeWithTag("connection-phone").captureToImage().asSkiaBitmap()
+            val png = org.jetbrains.skia.Image.makeFromBitmap(preview).encodeToData(EncodedImageFormat.PNG)!!
+            Files.write(java.nio.file.Path.of("build", "preview-connection-phone.png"), png.bytes)
+            compose.onNodeWithText("使用已保存密码重连").performScrollTo().performClick()
+            compose.waitUntil(5000) { attempts.get() == 2 }
+            compose.onNodeWithText("切换账号或更新密码").performScrollTo().performClick()
+            compose.onNodeWithTag("password").performScrollTo().performTextInput("new-password")
+            compose.onNodeWithText("登录并同步").performScrollTo().performClick()
+            compose.waitUntil(5000) { attempts.get() == 3 }
+            compose.onNodeWithText("登录并同步").assertIsEnabled()
+            compose.onNodeWithTag("account").performTextReplacement("87654321")
+            compose.onNodeWithText("登录并同步").assertIsNotEnabled()
+        } finally { directory.toFile().deleteRecursively() }
+    }
+
     @Test fun `existing authenticated session still exposes saved login removal after recreation`() {
         val directory = Files.createTempDirectory("ahu-saved-state")
         try {

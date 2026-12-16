@@ -170,7 +170,12 @@ class ImportViewModel(application: Application) : AndroidViewModel(application) 
     val storage = AccountStorage(root)
     private val passwordStore = EncryptedCredentialStore(root.resolve("login.bin"), AndroidCredentialProtector())
     val credentials: CredentialStore = object : CredentialStore {
-        override fun load(): SavedLogin? = if (authPrefs.getString("source",null)=="web") null else passwordStore.load()
+        override fun load(): SavedLogin? {
+            val login = passwordStore.load()?.takeIf(storage::acceptsLogin) ?: return null
+            if (authPrefs.getString("source", null) == "web" &&
+                browserSessions.load()?.account != login.account) return null
+            return login
+        }
         override fun save(login: SavedLogin) = passwordStore.save(login)
         override fun clear() = passwordStore.clear()
     }
@@ -216,9 +221,11 @@ class ImportViewModel(application: Application) : AndroidViewModel(application) 
         if (authPrefs.getString("source",null)=="password") return@withSession false
         val session = browserSessions.load() ?: return@withSession false
         school.resumeSession(session)
-        // Web login is the selected source; obsolete/corrupt password data must
-        // neither block it nor become a fallback for another account.
-        runCatching { passwordStore.clear() }
+        // A verified web login can renew the same account without losing its password.
+        runCatching {
+            val saved = passwordStore.load()
+            if (saved != null && saved.account != session.account) passwordStore.clear()
+        }
         selectAccount(session.account)
         true
     }

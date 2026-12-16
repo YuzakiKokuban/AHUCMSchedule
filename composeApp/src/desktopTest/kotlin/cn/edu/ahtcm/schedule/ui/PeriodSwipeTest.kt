@@ -35,6 +35,9 @@ class PeriodSwipeTest {
             compose.onNodeWithTag("week-swipe").performTouchInput { swipeUp() }
             compose.onNodeWithText("第 8 周").assertExists()
             compose.onNodeWithText("基础护理学").assertIsNotDisplayed()
+            compose.onNodeWithTag("week-swipe").performTouchInput { swipeLeft() }
+            compose.onNodeWithTag("week-swipe").performTouchInput { swipeRight() }
+            compose.onNodeWithText("基础护理学").assertIsNotDisplayed()
             compose.onNodeWithTag("week-swipe").performTouchInput { swipeDown() }
             compose.onNodeWithTag("week-swipe").performTouchInput { swipe(center, center.copy(x = center.x - 20f)) }
             compose.onNodeWithText("第 8 周").assertExists()

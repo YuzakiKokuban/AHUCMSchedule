@@ -33,7 +33,10 @@ fun main() {
         override val desktop = true
         override val syncGate = SyncGate()
         override val termSelection get() = storage.termSelection
-        override val credentials = EncryptedCredentialStore(directory.resolve("login.bin"), WindowsCredentialProtector())
+        private val passwordStore = EncryptedCredentialStore(directory.resolve("login.bin"), WindowsCredentialProtector())
+        override val credentials = object : CredentialStore by passwordStore {
+            override fun load() = passwordStore.load()?.takeIf(storage::acceptsLogin)
+        }
         override val integrationFeedback = feedback
         override fun consumeFeedback(id: Long) { if(feedback.value?.id==id) feedback.value=null }
         override val calendarActionLabel = "导出日历 ICS"

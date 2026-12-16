@@ -23,6 +23,12 @@ class AccountStorage(private val root: Path) {
 
     @Synchronized fun matchesSession(client: SchoolClient) = client.isAuthenticated && key != null && key == client.accountKey
 
+    /** An interrupted account switch may leave the previous encrypted file on disk. */
+    fun acceptsLogin(login: SavedLogin): Boolean {
+        val active = key ?: return true
+        return active == accountKey(login.account)
+    }
+
     @Synchronized fun select(account: String) {
         require(account.isNotBlank())
         val next = accountKey(account)

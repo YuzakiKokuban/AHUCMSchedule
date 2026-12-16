@@ -5,7 +5,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.*
@@ -81,8 +82,12 @@ internal fun AdaptiveAppScaffold(
                         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             destinations.forEach { item ->
                                 val label = item.label
+                                val highlight by animateColorAsState(
+                                    if (page == item.page) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent,
+                                    tween(160), label = "navigation-highlight"
+                                )
                                 Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
-                                    .background(if (page == item.page) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent)
+                                    .background(highlight)
                                     .selectable(page == item.page, role = Role.Tab, onClick = { onNavigate(item.page) })
                                     .testTag("destination-${item.page}").padding(horizontal = if (expanded) 14.dp else 2.dp, vertical = 14.dp),
                                     contentAlignment = if (expanded) Alignment.CenterStart else Alignment.Center) {
@@ -111,9 +116,11 @@ internal fun AdaptiveAppScaffold(
 internal fun AppTopBar(desktop: Boolean, page: Int, syncing: Boolean, enabled: Boolean, onSync: () -> Unit) {
     val title = if (desktop) when (page) { 0 -> "我的课表"; 1 -> "调课通知"; 2 -> "连接教务"; else -> "校历" } else "岐黄课表"
     val action: @Composable () -> Unit = {
-        val rotation = if (syncing) rememberInfiniteTransition().animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing))).value else 0f
+        val rotation = if (syncing) rememberInfiniteTransition().animateFloat(
+            0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing))
+        ) else null
         IconButton(onClick = onSync, enabled = enabled, modifier = Modifier.size(44.dp)) {
-            Icon(MiuixIcons.Refresh, contentDescription = "同步", modifier = Modifier.size(24.dp).rotate(rotation))
+            Icon(MiuixIcons.Refresh, contentDescription = "同步", modifier = Modifier.size(24.dp).graphicsLayer { rotationZ = rotation?.value ?: 0f })
         }
     }
     if (LocalAppLayout.current.shortWindow) Row(Modifier.fillMaxWidth()
