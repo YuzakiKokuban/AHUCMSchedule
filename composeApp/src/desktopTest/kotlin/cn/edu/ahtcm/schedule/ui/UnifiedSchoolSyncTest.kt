@@ -112,6 +112,31 @@ class UnifiedSchoolSyncTest {
         } finally { dir.toFile().deleteRecursively() }
     }
 
+    @Test fun `transient school timetable failure reconnects once and retries quietly`() = runBlocking {
+        val dir = Files.createTempDirectory("transient-session-recovery")
+        try {
+            val requests = mutableListOf<SchoolRequest>()
+            var incompletePages = 1
+            val client = school(requests, incompleteMainPage = { incompletePages-- > 0 })
+            val actions = object : PlatformActions {
+                override val repository = ScheduleRepository(dir)
+                override val school = client
+                override val credentials = object : CredentialStore {
+                    override fun load() = SavedLogin("student", "example")
+                    override fun save(login: SavedLogin) = error("Unexpected credential write")
+                    override fun clear() = error("Unexpected credential removal")
+                }
+                override fun openSchool() = Unit
+                override fun chooseXls(onResult: (ByteArray?, String?) -> Unit) = Unit
+            }
+            client.login("student", "example")
+            val result = synchronizeSchool(actions, layoutTerm)
+            assertIs<UpdateResult.Success>(result.schedule)
+            assertEquals(2, requests.count { URI(it.url).path == "/tpass/login" && it.method == "POST" })
+            assertEquals(2, requests.count { URI(it.url).path == "/new/student/xsgrkb/main.page" })
+        } finally { dir.toFile().deleteRecursively() }
+    }
+
     @Test fun `expired session renews once and only for the current account`() = runBlocking {
         val dir = Files.createTempDirectory("session-renewal")
         try {
@@ -148,14 +173,18 @@ class UnifiedSchoolSyncTest {
         } finally { dir.toFile().deleteRecursively() }
     }
 
-    private fun school(requests: MutableList<SchoolRequest>, current: String = "202601", failCalendar: Boolean = false, failTimetable: Boolean = false, expire: () -> Boolean = { false }) = SchoolClient(SchoolTransport { request ->
+    private fun school(requests: MutableList<SchoolRequest>, current: String = "202601", failCalendar: Boolean = false, failTimetable: Boolean = false, expire: () -> Boolean = { false }, incompleteMainPage: () -> Boolean = { false }) = SchoolClient(SchoolTransport { request ->
         requests += request
         val periods = (1..14).joinToString(",") { """{"jcdm":"$it","qssj":"08:30:00","jssj":"09:10:00"}""" }
         val body = when (URI(request.url).path) {
             "/tpass/login" -> if (request.method == "GET")
                 "<form id='loginForm' action='/tpass/login'><input name='lt' value='token'></form>" else "ok"
             "/new/desktop/getMenu" -> "xsgrkb/main.page"
-            "/new/student/xsgrkb/main.page" -> if (expire()) "<form id='loginForm'></form>" else "url: '/new/student/xsgrkb/week.page?xnxqdm=$current'"
+            "/new/student/xsgrkb/main.page" -> when {
+                expire() -> "<form id='loginForm'></form>"
+                incompleteMainPage() -> "<title>Temporarily unavailable</title>"
+                else -> "url: '/new/student/xsgrkb/week.page?xnxqdm=$current'"
+            }
             "/new/student/xsgrkb/week.page" -> """<select id='xnxqdm'><option value='202601' selected>2026-2027-1</option></select><script>var businessHours = $.parseJSON('[$periods]');</script>"""
             "/new/student/xlxx/xlxxlist.page" -> """<select id='xnxqdm'><option value='202601' ${if (current == "202601") "selected" else ""}>2026-2027-1</option><option value='202602' ${if (current == "202602") "selected" else ""}>2026-2027-2</option></select>"""
             "/new/xlxx/data" -> if (failCalendar) """{"code":0,"data":[]}""" else layoutCalendarJson()

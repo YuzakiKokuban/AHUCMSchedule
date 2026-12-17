@@ -145,7 +145,10 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
     var editingLogin by remember { mutableStateOf(false) }
     var confirmingClear by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
+    var integrationHint by remember(repository) { mutableStateOf<String?>(null) }
+    var syncHint by remember(repository, selectedTerm?.code) { mutableStateOf<String?>(null) }
     var retryOnReturn by remember { mutableStateOf(false) }
+    var reconnectRequested by remember { mutableStateOf(false) }
     var saveWarning by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf(platform.repository.loadError) }
     var failure by remember { mutableStateOf(platform.repository.loadError != null) }
@@ -171,6 +174,7 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
         terms = knownTerms(platform)
         if (platform.sessionReady) {
             authenticated = true
+            syncHint = null
             if (generation > 0L) {
                 password = ""
                 editingLogin = false
@@ -188,8 +192,8 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
         if (platform.repository !== expectedOwner) return
         if (!platform.sessionReady) {
             authenticated = false
-            message = "请重新登录后同步；当前账号尚未完成连接。"
-            failure = true
+            syncHint = if (savedAccount != null || platform.webLoginAvailable) "正在重新连接教务…" else "请连接教务后同步"
+            reconnectRequested = savedAccount != null || platform.webLoginAvailable
             return
         }
         if (busy || !syncGate.acquire()) return
@@ -205,19 +209,26 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
             calendarSnapshot = selectedTerm?.let { platform.academicCalendarStore?.snapshot(it.code) }
             calendarError = refreshed.calendarError
             terms = knownTerms(platform)
-            val errors = buildList {
-                (refreshed.schedule as? UpdateResult.Failure)?.let { add(it.message + if (snapshot != null) "；已保留这个学期的课表。" else "；这个学期暂无可用课表。") }
-                refreshed.calendarError?.let { add(it) }
-                addAll(refreshed.integrationErrors)
+            syncHint = when {
+                refreshed.schedule is UpdateResult.Failure -> if (snapshot == null) "课表暂未获取，请稍后重试" else "课表暂未更新，正在显示缓存"
+                else -> null
             }
-            failure = errors.isNotEmpty()
-            message = if (errors.isEmpty()) null else errors.joinToString("\n")
+            integrationHint = refreshed.integrationErrors.distinct().joinToString("\n").ifBlank { null }
             noticeSnapshot = refreshed.notices
             noticeError = refreshed.noticeError
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) {
-            failure = true
-            message = (e as? SchoolException)?.message ?: "同步未完成，请检查网络后重试。已保留本地数据。"
+            if (platform.repository !== owner) return
+            snapshot = selectedSnapshot()
+            calendarSnapshot = selectedTerm?.let { platform.academicCalendarStore?.snapshot(it.code) }
+            retryOnReturn = !platform.sessionReady && savedAccount != null
+            if (!platform.sessionReady && savedAccount != null &&
+                (e !is SessionExpiredException || !e.reauthenticationAttempted)) reconnectRequested = true
+            syncHint = when {
+                platform.sessionReady -> "同步暂未完成，请稍后重试"
+                savedAccount != null -> "暂时离线，点击同步重连"
+                else -> "请重新连接教务"
+            }
         } finally {
             authenticated = platform.sessionReady
             busy = false
@@ -264,16 +275,16 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
             editingLogin = false
             savedAccount = login.account.takeIf { persisted && platform.credentials != null }
             saveWarning = if (persisted) null else "本次已连接，登录信息保存失败。请检查本机存储后重试。"
+            syncHint = null
             failure = false
             message = null
             syncGate.nextCheckMillis = 0L
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) {
             authenticated = platform.sessionReady
-            failure = true
             platform.connectionFailed(e)
             retryOnReturn = !persist && e is java.io.IOException
-            message = (e as? SchoolException)?.message ?: "连接未完成，请检查网络后重试"
+            syncHint = (e as? SchoolException)?.message ?: "暂时离线，请检查网络后重试"
         } finally {
             busy = false
             connecting = false
@@ -291,14 +302,14 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                         authenticated = platform.sessionReady
                         snapshot = selectedSnapshot()
                         noticeSnapshot = platform.noticeStore?.snapshot()
+                        syncHint = null
                         failure = false
                         message = null
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (e: Exception) {
                     retryOnReturn = e is java.io.IOException
-                    message = if (retryOnReturn) "暂时无法连接教务，请检查网络后重试" else "网页会话已失效，请重新网页登录"
-                    failure = true
+                    syncHint = if (retryOnReturn) "暂时离线，请稍后重试" else "请重新网页登录"
                 }
             }
             val stored = withContext(Dispatchers.IO) { platform.credentials?.load() }
@@ -307,6 +318,9 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
             if (stored != null) {
                 account = stored.account
                 if (!platform.sessionReady) authenticate(stored, false)
+            }
+            if (!platform.sessionReady && syncHint == "正在重新连接教务…") {
+                syncHint = if (savedAccount != null) "暂时离线，请稍后重试" else "请重新连接教务"
             }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) {
@@ -317,6 +331,12 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
         }
     }
     LaunchedEffect(platform) { restoreLogin() }
+    LaunchedEffect(reconnectRequested) {
+        if (reconnectRequested) {
+            reconnectRequested = false
+            restoreLogin()
+        }
+    }
     LaunchedEffect(foreground) {
         if (foreground && retryOnReturn && !editingLogin && password.isEmpty()) restoreLogin()
     }
@@ -364,6 +384,7 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                     calendarSnapshot = importedTerm?.let { platform.academicCalendarStore?.snapshot(it.code) }
                     terms = knownTerms(platform)
                     failure = preferenceFailed
+                    syncHint = null
                     message = if (preferenceFailed) "课表已导入，但学期选择无法保存，下次打开可能需要重新选择" else null
                 }
                 is UpdateResult.Failure -> { failure = true; message = result.message + "；原有课表已保留。" }
@@ -427,6 +448,7 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                         val current = snapshot
                         if (current == null) {
                             selectedTerm?.let { Text(it.label, fontSize = 13.sp, color = Muted); Text("这个学期还没有缓存课表", color = Muted) }
+                            syncHint?.let { Text(it, fontSize = 12.sp, color = Muted) }
                             EmptySchedule({ if (authenticated || savedAccount != null) requestSync() else page = 2 }, { importFile() }, authenticated || savedAccount != null, !busy && !sharedSyncing)
                         } else {
                             val week = ChronoUnit.WEEKS.between(LocalDate.parse(current.weekOneMonday), monday) + 1
@@ -443,11 +465,13 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                             val formatted = formatInstant(current.retrievedAt)
                             val sourceLabel = when {
                                 current.source != "school" -> "文件导入 · $formatted  ／  请同步确认最新安排"
+                                authenticated && syncHint != null -> "上次教务同步 · $formatted  ／  暂未更新"
                                 authenticated -> "上次教务同步 · $formatted"
                                 savedAccount != null -> "上次教务同步 · $formatted  ／  点击同步重连"
                                 else -> "上次教务同步 · $formatted  ／  请登录检查更新"
                             }
                             Text(sourceLabel, fontSize = 12.sp, color = Muted)
+                            if (authenticated && syncHint != null) Text(syncHint!!, fontSize = 12.sp, color = Muted)
                             if (current.periods.isEmpty() && !LocalAppLayout.current.shortWindow) Text("作息时间待同步", fontSize = 11.sp, color = Muted)
                             Spacer(Modifier.height(if (LocalAppLayout.current.shortWindow) 2.dp else 8.dp))
                             val timetableScroll = rememberScrollState()
@@ -495,6 +519,10 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                                 else -> "登录成功后在本机加密保存密码，打开应用自动同步"
                             }
                             Text(saveWarning ?: hint, fontSize = 13.sp, color = Muted)
+                            if (!connecting && !sharedSyncing) {
+                                syncHint?.let { Text(it, fontSize = 13.sp, color = Muted) }
+                                integrationHint?.let { Text(it, fontSize = 13.sp, color = Muted) }
+                            }
                             Spacer(Modifier.height(12.dp))
                             if (hasLogin) {
                                 if (!editingLogin) {
@@ -527,7 +555,7 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                                 }
                             }
                         }
-                        if (hasLogin || saveWarning != null || (platform.webLoginAvailable && failure)) {
+                        if (hasLogin || saveWarning != null || (platform.webLoginAvailable && syncHint != null)) {
                             Spacer(Modifier.height(12.dp))
                             TextButton("清除已保存登录", { confirmingClear = true },
                                 enabled = available, modifier = Modifier.fillMaxWidth())
@@ -606,6 +634,8 @@ fun App(platform: PlatformActions, today: LocalDate = LocalDate.now(Shanghai)) {
                         savedAccount = null
                         saveWarning = null
                         retryOnReturn = false
+                        syncHint = null
+                        integrationHint = null
                         editingLogin = false
                         authenticated = false
                         account = ""

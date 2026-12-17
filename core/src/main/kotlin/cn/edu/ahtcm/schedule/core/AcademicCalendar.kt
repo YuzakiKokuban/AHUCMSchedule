@@ -97,7 +97,7 @@ object AcademicCalendarParser {
             require(seenMonths.zipWithNext().all { (a, b) -> a.plusMonths(1) == b })
             return AcademicCalendarSnapshot(term, days, now.toString()).also(::validateAcademicCalendar)
         } catch (_: UnpublishedCalendar) {
-            throw SchoolException("学校尚未发布这个学期的校历")
+            throw CalendarNotPublishedException()
         } catch (_: Exception) {
             throw SchoolException("学校校历数据校验失败，请重试或打开教务系统核对")
         }
@@ -106,3 +106,5 @@ object AcademicCalendarParser {
     private fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.content
     private class UnpublishedCalendar : Exception()
 }
+
+class CalendarNotPublishedException : SchoolException("学校尚未发布这个学期的校历")

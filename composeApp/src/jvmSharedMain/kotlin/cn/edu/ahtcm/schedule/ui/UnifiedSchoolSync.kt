@@ -35,24 +35,26 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
     val context = currentCoroutineContext()
     return withContext(Dispatchers.IO) {
         school.withSession {
+            var renewed = false
             fun checkGeneration() {
                 context.ensureActive()
                 if (platform.repository !== repository || platform.sessionGeneration?.value != generation) throw CancellationException("Account changed")
             }
             fun checkOwner() {
                 checkGeneration()
-                if (!platform.sessionReady) throw SessionExpiredException()
+                if (!platform.sessionReady) throw SessionExpiredException(renewed)
             }
-            var renewed = false
             fun <T> fetch(action: () -> T): T {
                 checkOwner()
                 return try {
                     action()
-                } catch (expired: SessionExpiredException) {
+                } catch (error: Exception) {
                     checkGeneration()
-                    if (renewed) throw expired
+                    // Only retry remote reads. Local writes and integrations run once.
+                    if (renewed || error is CalendarNotPublishedException ||
+                        (error !is SchoolException && error !is java.io.IOException)) throw error
                     val login = platform.credentials?.load()?.takeIf { school.matchesAccount(it.account) }
-                        ?: throw expired
+                        ?: throw error
                     checkGeneration()
                     renewed = true
                     school.login(login.account, login.password)
@@ -107,7 +109,7 @@ internal suspend fun synchronizeSchool(platform: PlatformActions, requested: Aca
                 }
                 null
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { "通知同步失败，保留上次结果；请检查网络或重新登录。" }
+            catch (_: Exception) { "通知暂未更新" }
             checkOwner()
             SchoolRefresh(result, noticeStore?.snapshot(), noticeError, term?.let { calendarStore?.snapshot(it.code) }, calendarError, term, integrationErrors)
         }

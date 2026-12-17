@@ -25,7 +25,7 @@ fun interface SchoolTransport {
     fun installSessionCookies(cookies: Map<String, String>) { throw UnsupportedOperationException("Browser sessions unavailable") }
 }
 open class SchoolException(message: String) : Exception(message)
-class SessionExpiredException : SchoolException("教务会话已过期，请重新连接")
+class SessionExpiredException(val reauthenticationAttempted: Boolean = false) : SchoolException("教务会话已过期，请重新连接")
 
 /** Cookies stay in memory. No global cookie handler, credentials, or body logging. */
 class SchoolHttpTransport : SchoolTransport {
